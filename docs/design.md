@@ -69,6 +69,15 @@ Each sensor's reading is modelled as `rssi = P - 10 n log10(d)`, with n = 3.0. F
 - The radius is found by re-solving with 4 dB of noise added to each reading and taking the distance that covers four in five of the answers.
 - Outside the sensors' bounding box only the direction is meaningful, and the result is marked.
 
+### Maps
+
+The solver works in metres on a flat plane. A map only supplies the conversion:
+
+- **Street map:** positions are stored as latitude and longitude. They are projected onto a local tangent plane around their centroid (metres east and north, an equirectangular approximation that is accurate to well under 1% over a few kilometres), solved there, and the answer converted back. Drawing uses Web Mercator at OpenStreetMap's tile zoom levels; a radius in metres becomes pixels through the Mercator scale at the map's latitude.
+- **Floor plan:** positions are stored as picture pixels. The scale line gives metres per pixel; y is flipped so that north is up as on the street map. The scale is the same in both directions, so a picture stretched unevenly gives distorted distances.
+
+Positions placed on the active map replace `--position` values entirely, rather than mixing two coordinate systems.
+
 ## Non-goals
 
 - Transmitting anything.

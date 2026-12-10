@@ -104,10 +104,10 @@ def test_hostile_field_types_do_not_break_the_event(tmp_path):
 def test_pwnagotchi_with_its_deauth_burst(tmp_path):
     def build(s):
         s.beacons(AP, "home", T0, T0 + 12)
-        s.add(T0 + 1, advert_frame(), rssi=-38)
-        for i in range(64):  # bettercap: 64 frames each way, reason 6
-            s.deauth(T0 + 5 + i * 0.004, dst=STA, src=AP, bssid=AP, reason=6, rssi=-38, seq=i)
-            s.deauth(T0 + 5.001 + i * 0.004, dst=AP, src=STA, bssid=AP, reason=6, rssi=-38, seq=i)
+        s.add(T0 + 1, advert_frame(), rssi=-25)
+        for i in range(64):  # bettercap: 64 frames each way, reason 6; 20 dB louder than the real access point
+            s.deauth(T0 + 5 + i * 0.004, dst=STA, src=AP, bssid=AP, reason=6, rssi=-25, seq=i)
+            s.deauth(T0 + 5.001 + i * 0.004, dst=AP, src=STA, bssid=AP, reason=6, rssi=-25, seq=i)
 
     events = _run(tmp_path, build)
     kinds = {(e["kind"], e["severity"]) for e in events}

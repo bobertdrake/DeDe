@@ -24,6 +24,7 @@ tray = ["PyQt6"]
 test = ["pytest", "scapy", "PyQt6"]
 
 [project.scripts]
+dede = "dede.launch:main"
 dede-intel = "dede.intel.__main__:main"
 dede-replay = "dede.replay:main"
 dede-sensor = "dede.sensor:main"

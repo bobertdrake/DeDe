@@ -23,7 +23,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from ..frames import Dot11, FrameRecord, is_group, mac_str, reason_code
-from ..tables import DeviceTable
+from ..tables import MATCH, MISMATCH, DeviceTable, compare
 
 WINDOW = 600.0  # seconds a campaign stays open after its last forged frame
 RSSI_MISMATCH = 8  # dB off an access point's baseline that counts as "wrong strength"
@@ -63,7 +63,8 @@ class Campaign:
 
 
 class CampaignDetector:
-    def __init__(self) -> None:
+    def __init__(self, trusted: frozenset = frozenset()) -> None:
+        self.trusted = trusted
         self._campaign: Campaign | None = None
         self._next_id = 1
         # (bssid, client) -> {from_ap: (ts, rssi)}: last frame seen each way
@@ -123,17 +124,25 @@ class CampaignDetector:
             return [self._event(camp, "update", rec.ts, devices)]
         return []
 
+    def _is_trusted(self, bssid: bytes, ap) -> bool:
+        return bool(self.trusted) and bool(
+            ({mac_str(bssid).lower()} | ({ap.ssid.lower()} if ap and ap.ssid else set())) & self.trusted)
+
     def _forged(self, rec: FrameRecord, bssid: bytes, client: bytes, from_ap: bool,
                 devices: DeviceTable) -> str | None:
         why = None
-        if from_ap:
-            ap = devices.get(bssid)
-            if ap is not None and ap.rssi_n >= MIN_BASELINE and abs(rec.rssi - ap.rssi_avg) >= RSSI_MISMATCH:
-                why = WRONG_STRENGTH
+        ap = devices.get(bssid)
+        heard = compare(rec.rssi, [ap])  # against where the access point is
+        if from_ap and heard and heard[0] == MISMATCH:
+            why = WRONG_STRENGTH
         if not is_group(client):
             sides = self._sides.setdefault((bssid, client), {})
             other = sides.get(not from_ap)
-            if other and rec.ts - other[0] <= MIRROR_WINDOW and abs(rec.rssi - other[1]) <= MIRROR_RSSI:
+            # Both sides at one strength is one transmitter. If that strength
+            # is the access point's own, the transmitter is the network's
+            # equipment disconnecting its own device, not an attacker.
+            if (other and rec.ts - other[0] <= MIRROR_WINDOW and abs(rec.rssi - other[1]) <= MIRROR_RSSI
+                    and not (heard and heard[0] == MATCH) and not self._is_trusted(bssid, ap)):
                 why = why or ONE_SOURCE
             sides[from_ap] = (rec.ts, rec.rssi)
         return why

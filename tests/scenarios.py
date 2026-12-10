@@ -91,10 +91,10 @@ class Scenario:
                 fh.write(pkt)
         return path
 
-    def run(self, path: Path) -> list[dict]:
+    def run(self, path: Path, engine: Engine | None = None) -> list[dict]:
         """Write the capture, replay it through a fresh engine, return all events."""
         self.write(path)
-        engine = Engine()
+        engine = engine or Engine()
         events: list[dict] = []
         for rec in read_pcap(path):
             events += engine.process(rec)

@@ -79,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("import").add_argument("file")
     sub.add_parser("incidents")
     sub.add_parser("profiles")
+    sub.add_parser("reassess")
     sub.add_parser("report").add_argument("which", nargs="?", default="latest")
     args = parser.parse_args(argv)
 
@@ -100,6 +101,13 @@ def main(argv: list[str] | None = None) -> int:
             nets = ", ".join(str(n["ssid"] or n["bssid"]) for n in case.networks())
             print(f"{case.head['_id']:>5}  {report.when(case.first_ts)}  {case.head['severity']:<10} "
                   f"{case.frames:>6} frames  {nets}  [{case.confidence}: {actor.label if actor else '?'}]")
+        return 0
+    if args.cmd == "reassess":
+        changed = store.reassess()
+        for row, before in changed:
+            print(f"{report.when(row['first_ts'])}  {row.get('ssid') or row['bssid']}: {before} -> "
+                  f"{store.get(row['_id'])['severity']}")
+        print(f"{len(changed)} incident(s) were a network's own disconnects, not attacks")
         return 0
     if args.cmd == "profiles":
         for actor in intel.actors.values():

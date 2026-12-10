@@ -2,7 +2,7 @@
 Type=Application
 Name=DeDe
 Comment=Wi-Fi deauthentication attack detector
-Exec=dede-tray
+Exec=dede --hide
 Icon=network-wireless
 Terminal=false
 Categories=Network;Security;

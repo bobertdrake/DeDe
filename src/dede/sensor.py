@@ -7,15 +7,18 @@ socket and to put the interface into monitor mode.
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import socket
 import sys
+import threading
 import time
 
 from . import events as ev
 from . import iface as ifc
 from .capture import FLOOR, UNICAST_FLOOR, Capture
 from .channels import Scheduler
+from .detectors.flood import FloodConfig
 from .engine import Engine
 from .frames import freq_to_channel
 from .publish import DEFAULT_PORT, EventPublisher, parse_endpoint, socket_path
@@ -193,6 +196,36 @@ class Sensor:
             self._emit(event)
 
 
+def _started(pid: int) -> str | None:
+    """When a process started (from /proc), or None if it is gone. Telling a
+    process from a later one that was given the same number needs both."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as fh:
+            stat = fh.read()
+    except OSError:
+        return None
+    fields = stat.rsplit(")", 1)[-1].split()
+    if fields[0] in ("Z", "X"):  # exited, only waiting to be reaped
+        return None
+    return fields[19]
+
+
+def watch(sensor, parent: int | None, stop_file: str | None, log=None, poll: float = 1.0) -> None:
+    """Stop the sensor when the process that started it is gone, or when it
+    asks by creating ``stop_file``. The launcher runs as the user and cannot
+    signal a sensor running as root; this is how it says stop."""
+    born = _started(parent) if parent else None
+    while not sensor.stop:
+        if parent and (born is None or _started(parent) != born):
+            if log:
+                log("dede-sensor: the program that started me has exited; stopping")
+            sensor.stop = True
+        elif stop_file and os.path.exists(stop_file):
+            sensor.stop = True
+        else:
+            time.sleep(poll)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dede-sensor", description=__doc__)
     parser.add_argument("--iface", help="wireless interface (default: the only one present)")
@@ -208,16 +241,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--position", metavar="X,Y",
                         help="where this sensor is, in metres on your own floor plan; "
                              "with three or more placed sensors an attacker can be located")
+    parser.add_argument("--trust", action="append", default=[], metavar="NETWORK",
+                        help="a network name or access point address whose own disconnects are never raised "
+                             "(frames at its usual signal strength); forged frames against it still are. Repeatable")
     parser.add_argument("--listen", metavar="HOST:PORT",
                         help=f"also serve events over TCP for a collector on another machine "
                              f"(default port {DEFAULT_PORT}). Unauthenticated: trusted networks only")
+    parser.add_argument("--parent", type=int, metavar="PID",
+                        help="stop when process PID exits (the dede launcher passes its own)")
+    parser.add_argument("--stop-file", metavar="PATH",
+                        help="stop when this file appears (how the dede launcher asks it to stop)")
     parser.add_argument("--no-setup", action="store_true",
                         help="interface is already in monitor mode; skips the capture check too")
     parser.add_argument("-v", "--verbose", action="store_true", help="print events to stderr")
     args = parser.parse_args(argv)
 
     def log(msg: str) -> None:
-        print(msg, file=sys.stderr, flush=True)
+        # Whoever was reading may have gone (a launcher that quit). Losing a
+        # log line must not stop the adapter being handed back.
+        try:
+            print(msg, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
 
     released = False
     name = None
@@ -269,7 +314,8 @@ def main(argv: list[str] | None = None) -> int:
         _restore(name if released else None, log, capture)
         return 130
 
-    sensor = Sensor(source, Engine(), Scheduler(freqs, args.dwell, args.hold), publisher, mon,
+    engine = Engine(FloodConfig(trusted=frozenset(t.strip().lower() for t in args.trust)))
+    sensor = Sensor(source, engine, Scheduler(freqs, args.dwell, args.hold), publisher, mon,
                     log=log if args.verbose else None, clock=time.time,
                     capture=capture, open_source=LiveSource.open,
                     notice=lambda msg: log(f"dede-sensor: {msg}"),
@@ -280,6 +326,9 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
+    if args.parent or args.stop_file:
+        threading.Thread(target=watch, args=(sensor, args.parent, args.stop_file, log),
+                         daemon=True).start()
     served = args.socket + (f" and tcp {args.listen}" if args.listen else "")
     log(f"dede-sensor: '{args.name}' listening on {mon}, {len(freqs)} channel(s), events at {served}")
     code = 0

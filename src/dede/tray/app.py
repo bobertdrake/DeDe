@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import os
 import re
 import shutil
 import signal
@@ -13,16 +14,22 @@ import tempfile
 import threading
 import time
 
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl
-from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtCore import QSize, Qt, QTimer, QUrl
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QMessageBox,
     QPushButton,
     QSplitter,
     QSystemTrayIcon,
@@ -32,11 +39,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ..intel import geo
 from ..intel.recorder import Recorder
+from ..intel.store import data_dir
 from ..intel.store import Store
 from ..publish import socket_path
 from . import text, view
 from .client import EventClient
+from .mapview import Geocoder, MapView
 from .model import ATTACK, DOWN, SUSPICIOUS, WATCHING, IncidentStore, NotifyPolicy
 
 _COLOURS = {DOWN: view.IDLE, WATCHING: view.OK, SUSPICIOUS: view.WARN, ATTACK: view.ATTACK}
@@ -69,6 +79,15 @@ QListWidget {{ background: {view.BG}; border: none; outline: none; padding: 6px;
 QListWidget::item {{ background: {view.PANEL}; border: 1px solid {view.LINE}; border-radius: 8px; margin: 4px 2px; }}
 QListWidget::item:selected {{ background: {view.RAISED}; border: 1px solid {view.ACCENT}; }}
 QTextBrowser {{ background: {view.PANEL}; border: 1px solid {view.LINE}; border-radius: 8px; padding: 14px; }}
+QComboBox, QLineEdit {{ background: {view.RAISED}; border: 1px solid {view.LINE}; border-radius: 6px;
+                        padding: 6px 10px; }}
+QComboBox:focus, QLineEdit:focus {{ border-color: {view.ACCENT}; }}
+QComboBox QAbstractItemView {{ background: {view.PANEL}; border: 1px solid {view.LINE};
+                               selection-background-color: {view.RAISED}; }}
+QCheckBox {{ color: {view.MUTE}; spacing: 6px; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {view.LINE}; border-radius: 3px;
+                        background: {view.RAISED}; }}
+QCheckBox::indicator:checked {{ background: {view.ACCENT}; border-color: {view.ACCENT}; }}
 QSplitter::handle {{ background: {view.BG}; width: 8px; }}
 QScrollBar:vertical {{ background: {view.BG}; width: 10px; }}
 QScrollBar::handle:vertical {{ background: {view.LINE}; border-radius: 5px; min-height: 30px; }}
@@ -148,22 +167,26 @@ class Card(QWidget):
     def __init__(self, card: dict) -> None:
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        colour = view.SEVERITY.get(card["severity"], view.IDLE)
+        hidden = card.get("hidden", False)
+        colour = view.IDLE if hidden else view.SEVERITY.get(card["severity"], view.IDLE)
         stripe = QFrame()
         stripe.setFixedWidth(4)
         stripe.setStyleSheet(f"background: {colour}; border-radius: 2px;")
         title = QLabel(card["title"])
-        title.setStyleSheet("font-weight: 600; font-size: 11.5pt; background: transparent;")
-        status = QLabel(card.get("live", "LIVE") if card["open"] else card["when"])
-        status.setStyleSheet(f"color: {colour if card['open'] else view.MUTE}; background: transparent;"
-                             f"font-weight: {'700' if card['open'] else '400'};")
+        title.setStyleSheet(f"font-weight: 600; font-size: 11.5pt; background: transparent;"
+                            f"{'color: ' + view.MUTE + ';' if hidden else ''}")
+        live = card["open"] and not hidden
+        label = hidden if isinstance(hidden, str) else "HIDDEN"
+        status = QLabel(label if hidden else card.get("live", "LIVE") if live else card["when"])
+        status.setStyleSheet(f"color: {colour if live else view.MUTE}; background: transparent;"
+                             f"font-weight: {'700' if live or hidden else '400'};")
         top = QHBoxLayout()
         top.addWidget(title, 1)
         top.addWidget(status)
         lines = QVBoxLayout()
         lines.setSpacing(2)
         lines.addLayout(top)
-        for key, style in (("sub", f"color: {view.FG};"), ("who", f"color: {view.MUTE};")):
+        for key, style in (("sub", f"color: {view.MUTE if hidden else view.FG};"), ("who", f"color: {view.MUTE};")):
             label = QLabel(card[key])
             label.setStyleSheet(style + " background: transparent;")
             lines.addWidget(label)
@@ -209,67 +232,12 @@ class CardList(QListWidget):
             return True
         return False
 
-
-class SensorMap(QWidget):
-    """Placed sensors on the site's own plan, and where the last attacker was."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setMinimumHeight(260)
-        self.sensors: dict[str, dict] = {}
-        self.found: dict | None = None
-
-    def show_state(self, sensors: dict[str, dict], found: dict | None) -> None:
-        self.sensors, self.found = sensors, found
-        self.update()
-
-    def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor(view.PANEL))
-        placed = {n: s for n, s in self.sensors.items() if s.get("x") is not None and s.get("y") is not None}
-        painter.setPen(QColor(view.MUTE))
-        if not placed:
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                             "No sensor has a position yet.\n\nStart each sensor with  --position X,Y  "
-                             "(metres on your own floor plan).\nWith three placed sensors, an attacker's "
-                             "position is estimated and drawn here.")
-            painter.end()
-            return
-        pos = (self.found or {}).get("position")
-        xs = [s["x"] for s in placed.values()] + ([pos["x"]] if pos else [])
-        ys = [s["y"] for s in placed.values()] + ([pos["y"]] if pos else [])
-        pad = max(3.0, (pos or {}).get("radius", 0.0))
-        x0, x1, y0, y1 = min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad
-        scale = min((self.width() - 60) / max(x1 - x0, 1e-6), (self.height() - 60) / max(y1 - y0, 1e-6))
-
-        def at(x: float, y: float) -> QPointF:  # y grows upward on a plan, downward on screen
-            return QPointF(30 + (x - x0) * scale, self.height() - 30 - (y - y0) * scale)
-
-        if pos:
-            centre = at(pos["x"], pos["y"])
-            radius = pos["radius"] * scale
-            fill = QColor(view.ATTACK)
-            fill.setAlpha(45)
-            painter.setBrush(fill)
-            painter.setPen(QPen(QColor(view.ATTACK), 1.5, Qt.PenStyle.DashLine))
-            painter.drawEllipse(centre, radius, radius)
-            painter.setBrush(QColor(view.ATTACK))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(centre, 5, 5)
-            painter.setPen(QColor(view.ATTACK))
-            painter.drawText(QRectF(centre.x() + 9, centre.y() - 20, 260, 18),
-                             f"attacker, within {pos['radius']:g} m")
-        heard = (self.found or {}).get("sensors", {})
-        for name, s in placed.items():
-            point = at(s["x"], s["y"])
-            painter.setBrush(QColor(view.ACCENT))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(point, 6, 6)
-            painter.setPen(QColor(view.FG))
-            label = name + (f"  {heard[name]:.0f} dBm" if name in heard else "")
-            painter.drawText(QRectF(point.x() + 10, point.y() - 9, 260, 18), label)
-        painter.end()
+    def selected_keys(self) -> list[tuple]:
+        """Every selected card's key (several with Ctrl or Shift)."""
+        rows = sorted(self.row(item) for item in self.selectedItems())
+        keys = [self.keys[r] for r in rows if 0 <= r < len(self.keys)]
+        current = self.current_key()
+        return keys or ([current] if current else [])
 
 
 class MainWindow(QWidget):
@@ -306,20 +274,78 @@ class MainWindow(QWidget):
 
         self.attacks, self.attack_detail = CardList(), self._detail(
             "Select an attack to see who is attacking and what is being attacked.")
+        self.attacks.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.attacks.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.show_hidden = QCheckBox("Show hidden")
+        self.show_hidden.setToolTip("Also list what was archived or marked as normal traffic")
+        self.archive_button = QPushButton("Archive")
+        self.archive_button.setToolTip("Take old attacks off this list. They stay in the database, in attacker "
+                                       "profiles and in reports. Attacks still in progress are not archived.")
+        self.archive_menu = QMenu(self.archive_button)
+        self.archive_menu.setStyleSheet(STYLE)
+        self.archive_button.setMenu(self.archive_menu)
+        self.normal_button = QPushButton("Mark as normal")
+        self.normal_button.setToolTip("Hide the selected items from the dashboard, profiles and reports. "
+                                      "They stay in the database. Ctrl or Shift selects several.")
+        self.normal_button.setEnabled(False)
+        tools = QHBoxLayout()
+        tools.setContentsMargins(4, 0, 4, 2)
+        tools.addWidget(self.show_hidden)
+        tools.addStretch(1)
+        tools.addWidget(self.archive_button)
+        tools.addWidget(self.normal_button)
+        attack_side = QWidget()
+        side = QVBoxLayout(attack_side)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(4)
+        side.addLayout(tools)
+        side.addWidget(self.attacks, 1)
         self.actors, self.actor_detail = CardList(), self._detail(
             "Select an attacker to see its profile.")
         self.sensors, self.sensor_detail = CardList(), self._detail("")
-        self.map = SensorMap()
+        self.map = MapView()
+        self.map_choice = QComboBox()
+        self.map_choice.setToolTip("The map in use. Sensors are placed on each map separately.")
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Find a place, or type latitude, longitude")
+        self.search.setToolTip("Coordinates go straight to the map. Anything else is looked up with "
+                               "OpenStreetMap's Nominatim, which receives what you type.")
+        self.place_button = QPushButton("Place sensor")
+        self.place_button.setObjectName("primary")
+        self.place_button.setToolTip("Select a sensor in the list, press this, then click where it is. "
+                                     "Drag a placed sensor to move it; right-click to remove it.")
+        self.add_map_button = QPushButton("Add floor plan…")
+        self.add_map_button.setToolTip("Use a picture of your own: a floor plan, site plan or aerial photo")
+        self.scale_button = QPushButton("Set scale")
+        self.scale_button.setToolTip("Click two points a known distance apart, then type the distance")
+        self.remove_map_button = QPushButton("Remove map")
+        tools = QHBoxLayout()
+        tools.setSpacing(8)
+        tools.addWidget(self.map_choice)
+        tools.addWidget(self.search, 1)
+        for button in (self.place_button, self.add_map_button, self.scale_button, self.remove_map_button):
+            tools.addWidget(button)
+        self.map_hint = QLabel()
+        self.map_hint.setObjectName("note")
+        self.map_hint.setWordWrap(True)
+        self.map_hint.setOpenExternalLinks(True)
+        map_panel = QWidget()
+        panel = QVBoxLayout(map_panel)
+        panel.setContentsMargins(0, 0, 0, 0)
+        panel.setSpacing(6)
+        panel.addLayout(tools)
+        panel.addWidget(self.map, 1)
+        panel.addWidget(self.map_hint)
         sensor_side = QSplitter(Qt.Orientation.Vertical)
-        sensor_side.addWidget(self.map)
+        sensor_side.addWidget(map_panel)
         sensor_side.addWidget(self.sensor_detail)
-        sensor_side.setSizes([340, 260])
+        sensor_side.setSizes([560, 170])
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        self.tabs.addTab(self._pair(self.attacks, self.attack_detail), "Attacks")
+        self.tabs.addTab(self._pair(attack_side, self.attack_detail), "Attacks")
         self.tabs.addTab(self._pair(self.actors, self.actor_detail), "Attackers")
-        self.tabs.addTab(self._pair(self.sensors, sensor_side), "Sensors")
+        self.tabs.addTab(self._pair(self.sensors, sensor_side), "Sensors and map")
 
         self.note = QLabel()
         self.note.setObjectName("note")
@@ -337,6 +363,7 @@ class MainWindow(QWidget):
     def _detail(placeholder: str) -> QTextBrowser:
         browser = QTextBrowser()
         browser.setOpenLinks(False)
+        browser.anchorClicked.connect(QDesktopServices.openUrl)
         browser.setPlaceholderText(placeholder)
         return browser
 
@@ -360,6 +387,11 @@ class MainWindow(QWidget):
         self.hide()
 
 
+def _case_rows(case) -> list[dict]:
+    """Every stored incident behind one attack, from every sensor that heard it."""
+    return [d for seen in [case] + case.others for d in [seen.head] + seen.deauths]
+
+
 class TrayApp:
     def __init__(self, sources: str | list[str], recorder: Recorder | None = None, open_path=None) -> None:
         self.store = IncidentStore()  # what is live, for the icon and the notifications
@@ -372,6 +404,7 @@ class TrayApp:
         self._recorded(recorder.store.close_open)
         self.window = MainWindow()
         self.intel = recorder.intel()
+        self._shown = self.intel  # what the Attacks list was built from (with hidden items, if shown)
         self._items: dict[tuple, object] = {}  # card key -> the case, sighting, incident or profile behind it
         self._status: dict[str, dict] = {}  # sensor name -> its latest status line
         self._history: dict[int, int] = {}  # per connection: backlog events still to come
@@ -379,12 +412,43 @@ class TrayApp:
         self._last_report: str | None = None
         self._clicked_report: str | None = None
         self._open_path = open_path or open_in_browser
+        self.waiting: str | None = None  # what to say while no sensor is connected, if not the default
 
         self.window.report_button.clicked.connect(self.open_selected_report)
         self.window.profiles_button.clicked.connect(self.open_profiles)
         self.window.attacks.currentRowChanged.connect(lambda _row: self._show_attack())
+        self.window.attacks.itemSelectionChanged.connect(self._update_normal_button)
+        self.window.attacks.customContextMenuRequested.connect(self._attack_menu)
+        self.window.normal_button.clicked.connect(self.toggle_normal)
+        self.window.show_hidden.toggled.connect(lambda _on: self.refresh())
+        menu = self.window.archive_menu
+        self._archive_selected = menu.addAction("Archive selected", self.archive_selected)
+        menu.addSeparator()
+        for days, label in ((1, "Archive everything older than a day"), (7, "Archive everything older than a week"),
+                            (30, "Archive everything older than a month")):
+            menu.addAction(label, lambda d=days: self.archive_older(d))
+        w = self.window
+        self.geocoder: Geocoder | None = None
+        self._map_shown: int | None = None  # the map last put in the view
+        self._map_note = ""  # a passing message under the map
+        self._ask_metres = self._metres_dialog
+        w.map_choice.activated.connect(self._choose_map)
+        w.search.returnPressed.connect(self._search)
+        w.place_button.clicked.connect(self._place_selected)
+        w.add_map_button.clicked.connect(lambda: self.add_floor_plan())
+        w.scale_button.clicked.connect(w.map.start_scale)
+        w.remove_map_button.clicked.connect(self.remove_map)
+        w.map.placed.connect(self._on_placed)
+        w.map.unplaced.connect(self._on_unplaced)
+        w.map.scale_line.connect(self._on_scale_line)
+        w.map.message.connect(self._map_message)
+        self._view_saver = QTimer()
+        self._view_saver.setSingleShot(True)
+        self._view_saver.setInterval(1000)
+        self._view_saver.timeout.connect(self._save_view)
+        w.map.view_changed.connect(self._view_saver.start)
         self.window.actors.currentRowChanged.connect(lambda _row: self._show_actor())
-        self.window.sensors.currentRowChanged.connect(lambda _row: self._show_sensor())
+        self.window.sensors.currentRowChanged.connect(lambda _row: (self._show_sensor(), self._update_map_buttons()))
 
         self.tray = QSystemTrayIcon()
         menu = QMenu()
@@ -432,6 +496,8 @@ class TrayApp:
         (self._connected.add if connected else self._connected.discard)(source)
         self._history.pop(source, None)
         self.store.set_connected(bool(self._connected))
+        if connected:
+            self.waiting = None
         if not self._connected:
             self._recorded(lambda: self.recorder.store.close_open())
         self.refresh()
@@ -465,7 +531,13 @@ class TrayApp:
     def _on_incident(self, event: dict, history: bool) -> None:
         entry, trigger = self.store.apply(event)
         trigger = None if history else self.policy.filter(self.store, entry, trigger, time.monotonic())
+        if trigger == "suspicious" and event.get("origin") in ("network", "unclear"):
+            trigger = None  # not shown to be forged: listed, but nobody is interrupted for it
         report = self._recorded(lambda: self.recorder.handle(event))
+        if self._recorded(lambda: self.recorder.store.is_normal(self.recorder.store.find(event))):
+            # Marked as normal traffic while still going: no popups, no alarm colour.
+            trigger, report = None, None
+            self.store.entries.pop(entry.key, None)
         if report:
             self._last_report = report
             self._report_action.setEnabled(True)
@@ -506,20 +578,39 @@ class TrayApp:
         if intel is None:
             return
         self.intel = intel
-        incidents = self._recorded(self.recorder.store.incidents) or []
-        in_case = {d["_id"] for case in intel.cases for seen in [case] + case.others for d in seen.deauths}
+        hidden = self.window.show_hidden.isChecked()
+        shown = (self._recorded(lambda: self.recorder.intel(include_normal=True)) if hidden else None) or intel
+        self._shown = shown
+        incidents = self._recorded(lambda: self.recorder.store.incidents(include_normal=hidden)) or []
+        in_case = {d["_id"] for case in shown.cases for seen in [case] + case.others for d in seen.deauths}
         rows: list[tuple[float, tuple, dict, object]] = []
-        for case in intel.cases:
-            rows.append((case.first_ts, ("attack", case.head["_id"]), view.attack_card(case, intel), case))
+
+        def mark(card: dict, normal: bool, archived: bool) -> dict:
+            return {**card, "hidden": "NORMAL" if normal else "ARCHIVED" if archived else False}
+
+        for case in shown.cases:
+            archived = all(d.get("_archived") for d in _case_rows(case))
+            if archived and not hidden:
+                continue
+            rows.append((case.first_ts, ("attack", case.head["_id"]),
+                         mark(view.attack_card(case, shown), case.head.get("_normal"), archived), case))
         for inc in incidents:
+            if inc.get("_archived") and not hidden:
+                continue
             if inc["kind"] == "pwnagotchi":
-                rows.append((inc["first_ts"], ("sighting", inc["_id"]), view.sighting_card(inc), inc))
+                rows.append((inc["first_ts"], ("sighting", inc["_id"]),
+                             mark(view.sighting_card(inc), inc["_normal"], inc["_archived"]), inc))
             elif inc["kind"] == "deauth" and inc["severity"] == "suspicious" and inc["_id"] not in in_case:
-                rows.append((inc["first_ts"], ("minor", inc["_id"]), view.minor_card(inc), inc))
+                rows.append((inc["first_ts"], ("minor", inc["_id"]),
+                             mark(view.minor_card(inc), inc["_normal"], inc["_archived"]), inc))
         rows.sort(key=lambda r: -r[0])
         rows = rows[:_MAX_CARDS]
         self._items = {key: item for _, key, _, item in rows}
         self.window.attacks.replace([(key, card) for _, key, card, _ in rows])
+        store = self.recorder.store
+        count = (self._recorded(store.count_normal) or 0) + (self._recorded(store.count_archived) or 0)
+        self.window.show_hidden.setText(f"Show hidden ({count})" if count else "Show hidden")
+        self._update_normal_button()
 
         profiles = view.profiles(intel)
         for p in profiles:
@@ -542,11 +633,21 @@ class TrayApp:
 
     def _refresh_sensors(self) -> None:
         sensors = self._sensor_rows()
+        store = self.recorder.store
+        active = self._recorded(store.active_map)
+        placed = (self._recorded(lambda: store.placements(active)) or {}) if active is not None else {}
+        info = self._recorded(lambda: store.map(active)) if active is not None else None
+        map_name = info["name"] if info else "the map"
         entries = []
         for name, s in sorted(sensors.items()):
             st = s.get("status") or {}
             hears = st.get("setup_rate")
-            place = f"at x {s['x']:g} m, y {s['y']:g} m" if s.get("x") is not None else "no position set"
+            if name in placed:
+                place = f"placed on {map_name}"
+            elif not placed and s.get("x") is not None:
+                place = f"at x {s['x']:g} m, y {s['y']:g} m (from --position)"
+            else:
+                place = f"not placed on {map_name}"
             entries.append((("sensor", name), {
                 "title": name, "severity": "ok" if s["online"] else "info", "open": s["online"], "live": "ONLINE",
                 "when": "offline, last heard " + view.clock(s["last_ts"]),
@@ -555,14 +656,203 @@ class TrayApp:
                 "who": place}))
             self._items[("sensor", name)] = s
         self.window.sensors.replace(entries)
-        located = None
-        for case in reversed(self.intel.cases):
-            located = self.intel.locate(case)
-            if located:
-                break
-        self.window.map.show_state(sensors, located)
+        self._refresh_map(placed, info)
         self._show_sensor()
         self._refresh_state()
+
+    # -- the map -------------------------------------------------------------
+
+    def _refresh_map(self, placed: dict, info: dict | None) -> None:
+        w, store = self.window, self.recorder.store
+        maps = self._recorded(store.maps) or []
+        w.map_choice.blockSignals(True)
+        w.map_choice.clear()
+        for m in maps:
+            label = m["name"] + ("" if m["kind"] == "street" or m["scale"] else "  (no scale yet)")
+            w.map_choice.addItem(label, m["id"])
+        if info:
+            w.map_choice.setCurrentIndex(max(0, w.map_choice.findData(info["id"])))
+        w.map_choice.blockSignals(False)
+        if info is None:
+            return
+        first = self._map_shown != info["id"]
+        self._map_shown = info["id"]
+        missing = ""
+        if info["kind"] == "street":
+            if first:
+                saved = self._recorded(lambda: store.setting("street_view"))
+                if saved:
+                    w.map.show_street(saved["lat"], saved["lon"], saved["zoom"])
+                elif placed:
+                    w.map.show_street()
+                    w.map.fit_street(list(placed.values()))
+                else:
+                    w.map.show_street(20.0, 0.0, 2)
+        elif not w.map.show_picture(info["path"], info["name"], info["scale"], info["line"]):
+            missing = f"The picture for {view.esc(info['name'])} is missing: {view.esc(info['path'])}"
+        located, when = None, None
+        for case in reversed(self.intel.cases):
+            found = self.intel.locate(case)
+            if found and (found.get("position") or {}).get("map"):
+                located, when = found, case.first_ts
+                break
+        w.map.set_overlay(placed, located)
+        self._update_map_buttons()
+        self._map_hint(info, placed, located, when, missing)
+
+    def _map_hint(self, info: dict, placed: dict, located: dict | None, when: float | None, missing: str) -> None:
+        if self._map_note:
+            text_ = self._map_note
+        elif missing:
+            text_ = missing
+        elif info["kind"] == "image" and not info["scale"]:
+            text_ = ("Set the scale: press Set scale, click both ends of something whose length you know "
+                     "(a wall, a doorway, a room), and type its length.")
+        elif not placed:
+            text_ = ("Place each sensor: select it in the list, press Place sensor, and click where it is."
+                     + (" Find your site first with the search box." if info["kind"] == "street" else ""))
+        elif len(placed) < 3:
+            text_ = (f"{len(placed)} sensor(s) placed. An attacker's position needs three or more sensors, "
+                     "not in a line, that hear the same attack.")
+        elif located:
+            pos = located["position"]
+            text_ = f"Showing the attack at {view.clock(when)}: estimated at {view.esc(pos['where'])}"
+            if pos.get("link"):
+                text_ += f" (<a href='{pos['link']}' style='color:{view.ACCENT}'>open in OpenStreetMap</a>)"
+        else:
+            text_ = f"{len(placed)} sensors placed. No attack heard by three of them yet."
+        self.window.map_hint.setText(text_)
+
+    def _map_message(self, message: str) -> None:
+        self._map_note = message
+        if message:
+            self.window.map_hint.setText(message)
+        else:
+            self._refresh_sensors()
+
+    def _update_map_buttons(self) -> None:
+        w = self.window
+        key = w.sensors.current_key()
+        w.place_button.setEnabled(bool(key))
+        w.place_button.setText(f"Place {key[1]}" if key else "Place sensor")
+        image = w.map.kind == "image"
+        w.search.setEnabled(not image)
+        w.scale_button.setEnabled(image)
+        w.remove_map_button.setEnabled(image)
+
+    def _active(self) -> int | None:
+        return self._recorded(self.recorder.store.active_map)
+
+    def _choose_map(self, index: int) -> None:
+        map_id = self.window.map_choice.itemData(index)
+        if map_id is None:
+            return
+        self.window.map.cancel()
+        self._recorded(lambda: self.recorder.store.set_setting("active_map", map_id))
+        self.refresh()
+
+    def _place_selected(self) -> None:
+        key = self.window.sensors.current_key()
+        if key:
+            self.window.map.start_placing(key[1])
+
+    def _on_placed(self, name: str, a: float, b: float) -> None:
+        active = self._active()
+        self._recorded(lambda: self.recorder.store.place(active, name, a, b))
+        self.window.note.setText(f"Placed {name}.")
+        self.refresh()
+
+    def _on_unplaced(self, name: str) -> None:
+        active = self._active()
+        self._recorded(lambda: self.recorder.store.unplace(active, name))
+        self.window.note.setText(f"Removed {name} from this map.")
+        self.refresh()
+
+    def _metres_dialog(self) -> float | None:
+        metres, ok = QInputDialog.getDouble(self.window, "Set scale", "How long is that line in reality, in metres?",
+                                            5.0, 0.01, 100000.0, 2)
+        return metres if ok else None
+
+    def _on_scale_line(self, ax: float, ay: float, bx: float, by: float) -> None:
+        metres = self._ask_metres()
+        if metres is None:
+            return
+        try:
+            scale = geo.scale_from_line(ax, ay, bx, by, metres)
+        except ValueError as exc:
+            self.window.note.setText(f"Scale not set: {exc}.")
+            return
+        active = self._active()
+        line = {"ax": ax, "ay": ay, "bx": bx, "by": by, "metres": metres}
+        self._recorded(lambda: self.recorder.store.set_scale(active, line, scale))
+        self.window.note.setText(f"Scale set: one pixel of this picture is {scale * 100:.1f} cm.")
+        self.refresh()
+
+    def add_floor_plan(self, path: str | None = None) -> int | None:
+        """Copy a picture into DeDe's data folder and make it the map in use."""
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(
+                self.window, "Add a floor plan or map picture", os.path.expanduser("~"),
+                "Pictures (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff)")
+            if not path:
+                return None
+        if QPixmap(path).isNull():
+            self.window.note.setText(f"Could not read {path} as a picture. PDFs need exporting to PNG first.")
+            return None
+        folder = os.path.join(data_dir(), "maps")
+        os.makedirs(folder, exist_ok=True)
+        name = os.path.splitext(os.path.basename(path))[0]
+        dest = os.path.join(folder, f"{int(time.time())}-{os.path.basename(path)}")
+        shutil.copyfile(path, dest)
+        store = self.recorder.store
+        map_id = self._recorded(lambda: store.add_image_map(name, dest))
+        self._recorded(lambda: store.set_setting("active_map", map_id))
+        self.refresh()
+        self.window.tabs.setCurrentIndex(2)
+        self.window.map.start_scale()
+        return map_id
+
+    def remove_map(self, confirm: bool = True) -> None:
+        active = self._active()
+        info = self._recorded(lambda: self.recorder.store.map(active))
+        if not info or info["kind"] == "street":
+            return
+        if confirm and QMessageBox.question(
+                self.window, "Remove map", f"Remove {info['name']} and the sensor positions on it? "
+                "Recorded attacks are kept.") != QMessageBox.StandardButton.Yes:
+            return
+        path = self._recorded(lambda: self.recorder.store.remove_map(active))
+        folder = os.path.join(data_dir(), "maps")
+        if path and os.path.abspath(path).startswith(os.path.abspath(folder) + os.sep) and os.path.exists(path):
+            os.remove(path)  # only the copy DeDe made
+        self._map_shown = None
+        self.refresh()
+
+    def _search(self) -> None:
+        text_ = self.window.search.text().strip()
+        if not text_:
+            return
+        place = geo.parse_latlon(text_)
+        if place:
+            self._go_to(place[0], place[1], text_)
+            return
+        if self.geocoder is None:
+            self.geocoder = Geocoder()
+            self.geocoder.found.connect(self._go_to)
+            self.geocoder.failed.connect(lambda why: self.window.map_hint.setText(f"Search: {why}."))
+        self.window.map_hint.setText("Searching…")
+        self.geocoder.search(text_)
+
+    def _go_to(self, lat: float, lon: float, label: str = "") -> None:
+        self.window.map.show_street(lat, lon, 18)
+        self._save_view()
+        self.window.map_hint.setText(f"Showing {view.esc(label)}. Now place your sensors." if label else "")
+
+    def _save_view(self) -> None:
+        m = self.window.map
+        if m.kind == "street":
+            self._recorded(lambda: self.recorder.store.set_setting(
+                "street_view", {"lat": m.lat, "lon": m.lon, "zoom": m.zoom}))
 
     def _show_attack(self) -> None:
         key = self.window.attacks.current_key()
@@ -570,12 +860,18 @@ class TrayApp:
         self.window.report_button.setEnabled(bool(key) and key[0] == "attack")
         if item is None:
             self.window.attack_detail.clear()
-        elif key[0] == "attack":
-            self.window.attack_detail.setHtml(view.attack_html(item, self.intel))
-        elif key[0] == "sighting":
-            self.window.attack_detail.setHtml(view.sighting_html(item))
         else:
-            self.window.attack_detail.setHtml(view.minor_html(item))
+            head = item.head if key[0] == "attack" else item
+            card = dict(zip(self.window.attacks.keys, self.window.attacks.cards)).get(key, {})
+            banner = (view.normal_banner(head) if head.get("_normal") else
+                      view.archived_banner(head) if card.get("hidden") == "ARCHIVED" else "")
+            if key[0] == "attack":
+                page = view.attack_html(item, self._shown)
+            elif key[0] == "sighting":
+                page = view.sighting_html(item)
+            else:
+                page = view.minor_html(item)
+            self.window.attack_detail.setHtml(banner + page)
 
     def _show_actor(self) -> None:
         item = self._items.get(self.window.actors.current_key())
@@ -595,8 +891,17 @@ class TrayApp:
                 "different places shows where the attacker is.</p>")
             return
         st = s.get("status") or {}
+        site = self.intel.site
+        if site is not None and key[1] in site.placements:
+            a, b = site.placements[key[1]]
+            where = (f"{a:.6f}, {b:.6f}" if site.map["kind"] == "street" else f"pixel {a:.0f}, {b:.0f}")
+            position = f"{where} on {view.esc(site.map['name'])}"
+        elif s.get("x") is not None and not (site and site.placements):
+            position = f"x {s['x']:g} m, y {s['y']:g} m (from --position)"
+        else:
+            position = "not placed on this map: select it and press Place"
         rows = [("State", "online" if s["online"] else "offline"),
-                ("Position", f"x {s['x']:g} m, y {s['y']:g} m" if s.get("x") is not None else "not set (--position X,Y)"),
+                ("Position", position),
                 ("Listening on", view.esc(st.get("iface", "?"))),
                 ("Channels", str(st.get("channels", "?"))),
                 ("Frames heard", str(st.get("packets", "?"))),
@@ -617,7 +922,7 @@ class TrayApp:
         now = time.time()
         online = [s for s in self._status.values() if now - s.get("ts", 0) < _ONLINE] if self._connected else []
         if not self._connected:
-            sub = "No sensor is connected. Start one with dede-sensor."
+            sub = self.waiting or "No sensor is connected. Start one with dede-sensor."
         else:
             frames = sum(s.get("packets", 0) for s in online)
             deaf = [str(s.get("sensor") or "local") for s in online if not s.get("unicast_frames")]
@@ -627,6 +932,91 @@ class TrayApp:
         self.window.set_state(state, sub)
 
     # -- actions -------------------------------------------------------------
+
+    def _row_ids(self, key: tuple) -> set[int]:
+        """The stored incidents behind one card of the Attacks list."""
+        item = self._items.get(key)
+        if item is None:
+            return set()
+        if key[0] != "attack":
+            return {item["_id"]}
+        return {d["_id"] for d in _case_rows(item)}
+
+    def _selection(self) -> tuple[list[tuple], bool]:
+        """Selected cards of the Attacks list, and whether they are all hidden ones."""
+        keys = [k for k in self.window.attacks.selected_keys() if k in self._items]
+        cards = dict(zip(self.window.attacks.keys, self.window.attacks.cards))
+        return keys, bool(keys) and all(cards.get(k, {}).get("hidden") for k in keys)
+
+    def _update_normal_button(self) -> None:
+        keys, restoring = self._selection()
+        self.window.normal_button.setEnabled(bool(keys))
+        self.window.normal_button.setText("Restore to dashboard" if restoring else "Mark as normal")
+        self._archive_selected.setEnabled(bool(keys) and not restoring)
+        self._archive_selected.setText(f"Archive {len(keys)} selected" if len(keys) > 1 else "Archive selected")
+
+    def _attack_menu(self, pos) -> None:
+        keys, restoring = self._selection()
+        if not keys:
+            return
+        menu = QMenu(self.window)
+        menu.setStyleSheet(STYLE)
+        label = "Restore to dashboard" if restoring else (
+            "Mark as normal traffic" if len(keys) == 1 else f"Mark {len(keys)} items as normal traffic")
+        menu.addAction(label, self.toggle_normal)
+        if not restoring:
+            menu.addAction("Archive" if len(keys) == 1 else f"Archive {len(keys)} items", self.archive_selected)
+        menu.exec(self.window.attacks.viewport().mapToGlobal(pos))
+
+    def toggle_normal(self) -> int:
+        """Mark the selected items as normal traffic, or restore them if they
+        all already are. The incidents stay in the database either way."""
+        keys, restoring = self._selection()
+        ids = set().union(*(self._row_ids(k) for k in keys)) if keys else set()
+        if not ids:
+            return 0
+        changed = self._recorded(lambda: self.recorder.store.mark_normal(ids, not restoring)) or 0
+        if restoring:
+            changed += self._recorded(lambda: self.recorder.store.archive(ids, False)) or 0
+        if not restoring:
+            # Whatever was live among them stops counting towards the alarm.
+            for row_id in ids:
+                row = self._recorded(lambda r=row_id: self.recorder.store.get(r))
+                if row:
+                    self.store.entries.pop((row["kind"], row["incident"], row["first_ts"]), None)
+        what = f"{len(keys)} item(s)"
+        self.window.note.setText(
+            f"Restored {what} to the dashboard." if restoring else
+            f"Marked {what} as normal traffic. They are kept in the database; tick Show hidden to see or restore them.")
+        self.refresh()
+        self._refresh_state()
+        return changed
+
+    def archive_selected(self) -> int:
+        """Archive the selected items of the Attacks list."""
+        keys, restoring = self._selection()
+        ids = set().union(*(self._row_ids(k) for k in keys)) if keys and not restoring else set()
+        if not ids:
+            return 0
+        store = self.recorder.store
+        changed = self._recorded(lambda: store.archive(ids)) or 0
+        live = [i for i in ids if (self._recorded(lambda r=i: store.get(r)) or {}).get("_open")]
+        note = f"Archived {len(keys)} item(s). They stay in attacker profiles and reports; tick Show hidden to see them."
+        if live:
+            note += " Attacks still in progress were left on the list."
+        self.window.note.setText(note)
+        self.refresh()
+        return changed
+
+    def archive_older(self, days: float, now: float | None = None) -> int:
+        """Archive everything that ended more than ``days`` ago."""
+        before = (now if now is not None else time.time()) - days * 86400
+        changed = self._recorded(lambda: self.recorder.store.archive_before(before)) or 0
+        age = {1: "a day", 7: "a week", 30: "a month"}.get(days, f"{days:g} days")
+        self.window.note.setText(f"Archived {changed} record(s) older than {age}." if changed else
+                                 f"Nothing older than {age} to archive.")
+        self.refresh()
+        return changed
 
     def show_window(self) -> None:
         self.window.show()

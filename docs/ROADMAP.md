@@ -8,7 +8,7 @@
 - A sensor can serve its event feed over TCP (`--listen`); the tray and `dede-intel record` follow any number of local or remote sensors.
 - Incidents from different sensors that overlap in time and share a target network are merged into one attack, with each sensor's signal reading kept.
 - Location from signal strength: a log-distance path-loss model, solved for position and transmit power together over a grid. The reported radius comes from re-solving with simulated noise, so it reflects the sensor layout. Mirror-image ambiguity and positions outside the sensors are flagged.
-- A Sensors tab with each sensor's health and a plan showing sensors and the latest estimate; a location section with a scale drawing in each incident report.
+- A Sensors and map tab: OpenStreetMap street map by default, or any floor plan picture with a scale set by one line of known length. Sensors are placed by clicking and moved by dragging; each map keeps its own positions. The latest estimate is drawn as an area, given as latitude and longitude (with an OpenStreetMap link) or as a point on the floor plan, and drawn on the floor plan in reports.
 - A feed client that falls behind is caught up instead of dropped.
 
 ### Next

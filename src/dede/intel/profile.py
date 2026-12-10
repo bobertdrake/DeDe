@@ -148,7 +148,8 @@ class Actor:
 class Intel:
     actors: dict
     cases: list
-    sensors: dict = field(default_factory=dict)  # name -> {"x", "y", ...}
+    sensors: dict = field(default_factory=dict)  # name -> {"x", "y", ...}, positions in metres
+    site: object = None  # intel.site.Site: the map in use, for turning metres back into places
 
     def case_for(self, row_id: int) -> Case | None:
         for case in self.cases:
@@ -163,7 +164,24 @@ class Intel:
         for name, view in case.views().items():
             place = self.sensors.get(name) or {}
             readings[name] = {"rssi": view["rssi"], "x": place.get("x"), "y": place.get("y")}
-        return locate.estimate(readings)
+        found = locate.estimate(readings)
+        site = self.site
+        if found is None or site is None:
+            return found
+        pos = found["position"]
+        if pos is None:
+            if site.why_not:
+                found["why_not"] = site.why_not
+            return found
+        if site.on_map:
+            pos["map"] = site.to_map(pos["x"], pos["y"])
+            pos["where"] = site.describe(pos["x"], pos["y"])
+            pos["link"] = site.link(pos["x"], pos["y"])
+            if pos.get("alternative"):
+                alt = pos["alternative"]
+                alt["map"] = site.to_map(alt["x"], alt["y"])
+                alt["where"] = site.describe(alt["x"], alt["y"])
+        return found
 
 
 def _sighting_key(s: dict) -> str:

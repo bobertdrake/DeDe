@@ -65,12 +65,36 @@ def sighting_card(event: dict) -> dict:
             "who": "An attack device announcing itself"}
 
 
-def minor_card(event: dict) -> dict:
+def normal_banner(head: dict) -> str:
+    return (f"<p style='background:{RAISED};color:{MUTE};padding:8px;margin:0 0 12px 0'>Marked as normal traffic. "
+            "Kept in the database, and left out of the dashboard, attacker profiles and reports. Use "
+            "<b>Restore to dashboard</b> to undo.</p>")
+
+
+def archived_banner(head: dict) -> str:
+    when = head.get("_archived")
+    on = f" on {day(when)}" if when else ""
+    return (f"<p style='background:{RAISED};color:{MUTE};padding:8px;margin:0 0 12px 0'>Archived{on}. Still counted "
+            "in attacker profiles and reports; only left off this list. Use <b>Restore to dashboard</b> to undo.</p>")
+
+
+def _minor_title(event: dict) -> tuple[str, str]:
+    """Title and who-line for an incident that is not an attack."""
     net = event.get("ssid") or event["bssid"]
+    if event.get("origin") == "network":
+        return f"Unusual disconnects on {net}", "Sent by the network's own equipment"
+    if event.get("origin") == "unclear":
+        return f"Disconnects on {net}, source unclear", "Could be the network itself or a nearby attacker"
+    return f"Possible attack on {net}", "Attacker: unidentified"
+
+
+def minor_card(event: dict) -> dict:
+    title, who = _minor_title(event)
     target = "every device" if event.get("broadcast") else event["client"]
-    return {"title": f"Possible attack on {net}", "severity": "suspicious", "open": bool(event.get("_open")),
+    count = event.get("messages") or event["frames"]
+    return {"title": title, "severity": "suspicious", "open": bool(event.get("_open")),
             "when": f"{day(event['first_ts'])} {clock(event['first_ts'])}",
-            "sub": f"{event['frames']} deauth frames aimed at {target}", "who": "Attacker: unidentified"}
+            "sub": f"{count} disconnect message(s) aimed at {target}", "who": who}
 
 
 def actor_card(p: dict) -> dict:
@@ -120,6 +144,10 @@ def hours_bar(hours: list[int]) -> str:
             f"12&nbsp;&nbsp;&nbsp;&nbsp;18&nbsp;&nbsp;&nbsp;23</span>")
 
 
+def _place(pos: dict) -> str:
+    return esc(pos["where"]) if pos.get("where") else f"x {pos['x']:g} m, y {pos['y']:g} m on your plan"
+
+
 def location_html(found: dict | None) -> str:
     if not found:
         return (f"<span style='color:{MUTE}'>One sensor heard this attack. Its signal strength says how near "
@@ -129,15 +157,16 @@ def location_html(found: dict | None) -> str:
            f"Nearest to <b>{esc(found['nearest'])}</b>, which heard it {found['lead']:g} dB louder than the next."]
     pos = found["position"]
     if pos:
-        where = (f"Estimated at <b>x {pos['x']:g} m, y {pos['y']:g} m</b> on your floor plan, "
-                 f"most likely within {pos['radius']:g} m of that point.")
+        where = (f"Estimated at <b>{_place(pos)}</b>, most likely within {pos['radius']:g} m of that point.")
         if pos["outside"]:
-            where = (f"Beyond the area your sensors enclose, in the direction of x {pos['x']:g} m, y {pos['y']:g} m. "
+            where = (f"Beyond the area your sensors enclose, in the direction of {_place(pos)}. "
                      "Outside the sensors only the direction is reliable.")
+        if pos.get("link"):
+            where += f" <a href='{esc(pos['link'])}' style='color:{ACCENT}'>Open in OpenStreetMap</a>"
         out.append(where)
         if pos.get("alternative"):
             alt = pos["alternative"]
-            out.append(f"<span style='color:{MUTE}'>The same readings also fit x {alt['x']:g} m, y {alt['y']:g} m, "
+            out.append(f"<span style='color:{MUTE}'>The same readings also fit {_place(alt)}, "
                        "outside the sensors. The position nearer the sensors is shown.</span>")
         out.append(f"<span style='color:{MUTE}'>From signal strength at {pos['sensors']} sensors; the readings "
                    f"disagree by {pos['misfit']:g} dB. Indoors this narrows it to a room or part of a floor.</span>")
@@ -233,13 +262,27 @@ def minor_html(event: dict) -> str:
         ("Deauth frames", f"{event['frames']} ({event.get('from_ap', 0)} posing as the access point, "
                           f"{event.get('from_client', 0)} as the device)"),
         ("Channel", esc(event.get("channel"))),
-        ("Sender", esc(text.attacker_line(event).removeprefix("Attacker: "))),
+        ("Sender", "this network's own equipment (heard at its access point's usual strength)"
+         if event.get("origin") == "network" else esc(text.attacker_line(event).removeprefix("Attacker: "))),
         ("Reason codes", esc(", ".join(f"{text.reason_text(c)} ×{n}" for c, n in event.get("reasons", {}).items()))),
         ("When", f"{clock(event['first_ts'])} to {clock(event['last_ts'])}"),
     ]
-    note = ("Too few frames to call an attack. A real access point also sends deauth frames, for example to "
-            "drop an idle device; the signal comparison above is what tells the two apart.")
-    return (f"<p style='font-size:17pt;font-weight:600;margin:0'>Possible attack on {esc(net)}</p>"
+    delta = event.get("origin_delta")
+    if event.get("origin") == "network":
+        note = (f"These arrived at the strength this network's access point is always heard at ({delta:+g} dB), so "
+                "they were sent from where it is: the network disconnecting its own device. Listed only because "
+                "there were unusually many.")
+    elif event.get("origin") == "unclear":
+        note = (f"These arrived {abs(delta):g} dB from this access point's usual strength. Signal strength moves "
+                "by several dB on its own, so that is too close to call them forged and too far to call them the "
+                "network's own.")
+    else:
+        note = ("Too few messages to call an attack. A real access point also sends deauth frames, for example to "
+                "drop an idle device; signal strength is what tells the two apart, and this network's is not "
+                "known well enough yet.")
+    if "messages" in event:
+        rows.insert(3, ("Distinct messages", f"{event['messages']} (the rest are retransmissions)"))
+    return (f"<p style='font-size:17pt;font-weight:600;margin:0'>{esc(_minor_title(event)[0])}</p>"
             f"<p style='margin:4px 0 0 0'>{_badge('suspicious')}</p>" + _h("What was heard") + _rows(rows)
             + "".join(f"<br>• {esc(e)}" for e in event.get("evidence", []))
             + f"<p style='color:{MUTE}'>{note}</p>")

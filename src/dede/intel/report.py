@@ -158,7 +158,17 @@ def _profile_block(p: dict, heading: bool = True) -> str:
     return "".join(out)
 
 
-def _location(found: dict | None, sensors: dict) -> str:
+def _where(pos: dict) -> str:
+    """A position as written in a report: on the map in use, or in plain metres."""
+    if pos.get("where"):
+        text = esc(pos["where"])
+        if pos.get("link"):
+            text += f" (<a href='{esc(pos['link'])}'>open in OpenStreetMap</a>)"
+        return text
+    return f"x {pos['x']:g} m, y {pos['y']:g} m on the site plan"
+
+
+def _location(found: dict | None, sensors: dict, site=None) -> str:
     if not found:
         return ("<p>One sensor heard this attack. Its signal strength says how near the attacker was to that "
                 "sensor, not where. The same attack heard by three sensors in known positions gives an area.</p>")
@@ -171,21 +181,80 @@ def _location(found: dict | None, sensors: dict) -> str:
         out.append(f"<p class='mute'>No position: {esc(found['why_not'])}.</p>")
         return "".join(out)
     if pos["outside"]:
-        out.append(f"<p>The attacker was beyond the area the sensors enclose, in the direction of x {pos['x']:g} m, "
-                   f"y {pos['y']:g} m. Outside the sensors only the direction is reliable.</p>")
+        out.append(f"<p>The attacker was beyond the area the sensors enclose, in the direction of {_where(pos)}. "
+                   "Outside the sensors only the direction is reliable.</p>")
     else:
-        out.append(f"<p>Estimated at <b>x {pos['x']:g} m, y {pos['y']:g} m</b> on the site plan, most likely within "
-                   f"{pos['radius']:g} m of that point.</p>")
+        out.append(f"<p>Estimated at <b>{_where(pos)}</b>, most likely within {pos['radius']:g} m of that point.</p>")
     if pos.get("alternative"):
         alt = pos["alternative"]
-        out.append(f"<p class='mute'>The same readings also fit x {alt['x']:g} m, y {alt['y']:g} m, outside the "
+        out.append(f"<p class='mute'>The same readings also fit {_where(alt)}, outside the "
                    "sensors: strength alone cannot tell a position from its mirror image beyond them. The one nearer "
                    "the sensors is shown.</p>")
-    out.append(_plan(found, sensors))
+    picture = _on_picture(found, site)
+    out.append(picture or _plan(found, sensors))
     out.append(f"<p class='mute'>From signal strength at {pos['sensors']} sensors, assuming strength falls with "
                f"distance at a path-loss exponent of {pos['exponent']:g}. The readings disagree by {pos['misfit']:g} dB "
                "at the best position. Indoors this narrows it to a room or part of a floor, not a point.</p>")
     return "".join(out)
+
+
+_MAX_EMBED = 8 << 20  # bytes of floor plan picture worth putting inside a report
+
+
+def _on_picture(found: dict, site) -> str | None:
+    """The estimate drawn on the floor plan in use, with the picture inside
+    the report so that it stays readable on its own. None when the map in use
+    is not a picture."""
+    import base64
+    import mimetypes
+
+    pos = found["position"]
+    info = getattr(site, "map", None) or {}
+    if info.get("kind") != "image" or not pos.get("map") or not site.frame:
+        return None
+    path = info.get("path") or ""
+    try:
+        if os.path.getsize(path) > _MAX_EMBED:
+            return None
+        with open(path, "rb") as fh:
+            data = base64.b64encode(fh.read()).decode()
+    except OSError:
+        return None
+    try:
+        from PyQt6.QtGui import QImageReader  # only for the picture's size; reads the header, needs no display
+    except ImportError:
+        return None  # without Qt the plain scale drawing is used instead
+    size = QImageReader(path).size()
+    w, h = size.width(), size.height()
+    if w <= 0 or h <= 0:
+        return None
+    mime = mimetypes.guess_type(path)[0] or "image/png"
+    px = 1 / site.frame.scale  # picture pixels per metre
+    cx, cy = pos["map"]
+    stroke = max(w, h) / 400
+    parts = [f"<svg viewBox='0 0 {w} {h}' role='img' aria-label='The floor plan, the sensors and the estimated "
+             f"position of the attacker' style='width:100%;border:1px solid var(--line);border-radius:8px'>",
+             f"<image href='data:{mime};base64,{data}' width='{w}' height='{h}'/>",
+             f"<circle cx='{cx:.1f}' cy='{cy:.1f}' r='{pos['radius'] * px:.1f}' fill='#e5484d' fill-opacity='.18' "
+             f"stroke='#e5484d' stroke-width='{stroke:.1f}' stroke-dasharray='{4 * stroke:.1f} {3 * stroke:.1f}'/>",
+             f"<circle cx='{cx:.1f}' cy='{cy:.1f}' r='{3 * stroke:.1f}' fill='#e5484d'/>"]
+    font = max(w, h) / 50
+    for name, (a, b) in site.placements.items():
+        heard = f" {found['sensors'][name]:.0f} dBm" if name in found["sensors"] else ""
+        parts.append(f"<circle cx='{a:.1f}' cy='{b:.1f}' r='{3 * stroke:.1f}' fill='#6e9bff' stroke='white' "
+                     f"stroke-width='{stroke:.1f}'/>" + _svg_label(a, b + font / 3, f"{name}{heard}", w, stroke, font,
+                                                                    "#111"))
+    parts.append(_svg_label(cx, cy - 3 * stroke, "attacker", w, stroke, font, "#e5484d"))
+    return "".join(parts) + "</svg>"
+
+
+def _svg_label(x: float, y: float, text: str, width: float, stroke: float, font: float, colour: str) -> str:
+    """A label beside a point, on whichever side keeps it inside the picture."""
+    left = x > width * 0.75
+    at = x - 5 * stroke if left else x + 5 * stroke
+    anchor = " text-anchor='end'" if left else ""  # (no backslashes inside f-strings before Python 3.12)
+    return (f"<text x='{at:.1f}' y='{y:.1f}' font-size='{font:.1f}' fill='{colour}' stroke='white' "
+            f"stroke-width='{stroke / 2:.1f}' paint-order='stroke'{anchor}>{esc(text)}</text>")
 
 
 def _plan(found: dict, sensors: dict) -> str:
@@ -295,7 +364,7 @@ def render_case(case: Case, intel: Intel) -> str:
     if evidence:
         out.append("<h2>Why this is judged an attack</h2><ul>" + "".join(f"<li>{esc(e)}</li>" for e in evidence) + "</ul>")
 
-    out.append("<h2>Where the attacker was</h2>" + _location(intel.locate(case), intel.sensors))
+    out.append("<h2>Where the attacker was</h2>" + _location(intel.locate(case), intel.sensors, intel.site))
 
     if prof:
         out.append(f"<h2>Attacker profile so far</h2><div class='card'>{_profile_block(prof)}</div>")

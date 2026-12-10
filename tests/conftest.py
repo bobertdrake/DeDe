@@ -1,6 +1,10 @@
 """Fixtures shared between test files."""
 
+import os
+
 import pytest
+
+os.environ.setdefault("DEDE_TILE_URL", "off")  # tests never fetch map tiles
 
 from scenarios import AP, STA, Scenario
 

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Start DeDe from this folder: the sensor (asks for your password) and the dashboard.
+# Run it as yourself, not with sudo. Options: ./dede --help
+here=$(cd "$(dirname "$0")" && pwd)
+PYTHONPATH="$here/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m dede "$@"

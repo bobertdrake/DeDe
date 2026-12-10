@@ -8,6 +8,8 @@ import time
 
 from . import report
 from .profile import build
+from .site import load as load_site
+from .site import sensor_positions
 from .store import Store
 
 _REWRITE_EVERY = 60.0  # seconds between rewrites of a report whose attack is still going
@@ -33,6 +35,8 @@ class Recorder:
         row_id = self.store.record(event)
         if row_id is None or event.get("severity") != "attack" or event["kind"] == "pwnagotchi":
             return None
+        if self.store.is_normal(row_id):
+            return None  # marked as normal traffic: no report
         closing = event.get("phase") == "close"
         if event["kind"] == "deauth" and not closing:
             return None
@@ -46,9 +50,14 @@ class Recorder:
         self._written[row_id] = now
         return self._write(case, intel)
 
-    def intel(self):
-        """Everything recorded, grouped into attacks and attackers."""
-        return build(self.store.incidents(), self.store.sensors())
+    def intel(self, include_normal: bool = False):
+        """Everything recorded, grouped into attacks and attackers. Incidents
+        marked as normal traffic are left out unless ``include_normal``."""
+        site = load_site(self.store)
+        intel = build(self.store.incidents(include_normal=include_normal),
+                      sensor_positions(self.store.sensors(), site))
+        intel.site = site
+        return intel
 
     def write_report(self, row_id: int) -> str | None:
         """Write the report for the attack a stored incident belongs to."""

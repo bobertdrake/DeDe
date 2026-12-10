@@ -32,7 +32,7 @@ class Engine:
         self.devices = DeviceTable()
         self.flood = FloodDetector(flood_config)
         self.pwnagotchi = PwnagotchiDetector()
-        self.campaign = CampaignDetector()
+        self.campaign = CampaignDetector((flood_config or FloodConfig()).trusted)
         self.frames_seen = 0
         self.frames_parsed = 0
         self.deauth_frames = 0  # deauth + disassoc frames seen, whatever their verdict

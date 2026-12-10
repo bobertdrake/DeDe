@@ -194,7 +194,9 @@ def test_sensor_holds_channel_during_attack_then_resumes_and_closes():
     sensor.step(0.3)
     assert tuned == [2412, 2437]
 
-    source.pending = [record_from_radiotap(0.4 + i * 0.01, radiotap(freq=2437) + DEAUTH) for i in range(12)]
+    burst = [bytes(Dot11(type=0, subtype=12, addr1=STA, addr2=AP, addr3=AP, SC=i << 4) / Dot11Deauth(reason=7))
+             for i in range(12)]  # twelve messages, not one sent twelve times
+    source.pending = [record_from_radiotap(0.4 + i * 0.01, radiotap(freq=2437) + f) for i, f in enumerate(burst)]
     sensor.step(0.5)  # still inside the dwell on 2437
     deauth = [e for e in publisher.events if e["kind"] == "deauth"]
     assert [e["severity"] for e in deauth] == ["info", "suspicious", "attack"]

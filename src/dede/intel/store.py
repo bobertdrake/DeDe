@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 
 _RANK = {"info": 0, "suspicious": 1, "attack": 2}
 KINDS = ("deauth", "pwnagotchi", "campaign")
@@ -41,6 +42,26 @@ CREATE TABLE IF NOT EXISTS sensors (
     x         REAL,
     y         REAL,
     status    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS maps (
+    id        INTEGER PRIMARY KEY,
+    kind      TEXT NOT NULL,          -- 'street' or 'image'
+    name      TEXT NOT NULL,
+    path      TEXT,                   -- the picture, for an image map
+    scale     REAL,                   -- metres per pixel, once a scale line is drawn
+    line      TEXT,                   -- that line: {"ax", "ay", "bx", "by", "metres"}
+    created_ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS placements (
+    map_id    INTEGER NOT NULL REFERENCES maps (id),
+    sensor    TEXT NOT NULL,
+    a         REAL NOT NULL,          -- latitude, or pixel x on a picture
+    b         REAL NOT NULL,          -- longitude, or pixel y
+    PRIMARY KEY (map_id, sensor)
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key       TEXT PRIMARY KEY,
+    value     TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS reports (
     incident_id INTEGER PRIMARY KEY REFERENCES incidents (id),
@@ -69,9 +90,89 @@ class Store:
         if self.path != ":memory:":
             self._db.execute("PRAGMA journal_mode=WAL")  # a tray and a recorder may share the file
         self._db.executescript(_SCHEMA)
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(incidents)")}
+        for column in ("normal", "archived"):  # databases from before these marks existed
+            if column not in columns:
+                with self._db:
+                    self._db.execute(f"ALTER TABLE incidents ADD COLUMN {column} REAL")
 
     def close(self) -> None:
         self._db.close()
+
+    # -- maps and where sensors are on them ----------------------------------
+
+    def setting(self, key: str, default=None):
+        row = self._db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def set_setting(self, key: str, value) -> None:
+        with self._db:
+            self._db.execute("INSERT INTO settings (key, value) VALUES (?,?) "
+                             "ON CONFLICT (key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
+
+    def street_map(self) -> int:
+        """The street map's id; there is always exactly one."""
+        row = self._db.execute("SELECT id FROM maps WHERE kind='street' ORDER BY id LIMIT 1").fetchone()
+        if row:
+            return row["id"]
+        with self._db:
+            return self._db.execute("INSERT INTO maps (kind, name, created_ts) VALUES ('street', 'Street map', ?)",
+                                    (time.time(),)).lastrowid
+
+    def maps(self) -> list[dict]:
+        """Every map, the street map first."""
+        self.street_map()
+        out = []
+        for row in self._db.execute("SELECT * FROM maps ORDER BY kind != 'street', id"):
+            out.append({"id": row["id"], "kind": row["kind"], "name": row["name"], "path": row["path"],
+                        "scale": row["scale"], "line": json.loads(row["line"]) if row["line"] else None})
+        return out
+
+    def map(self, map_id: int) -> dict | None:
+        return next((m for m in self.maps() if m["id"] == map_id), None)
+
+    def add_image_map(self, name: str, path: str) -> int:
+        with self._db:
+            return self._db.execute("INSERT INTO maps (kind, name, path, created_ts) VALUES ('image', ?, ?, ?)",
+                                    (name, path, time.time())).lastrowid
+
+    def set_scale(self, map_id: int, line: dict, scale: float) -> None:
+        with self._db:
+            self._db.execute("UPDATE maps SET scale=?, line=? WHERE id=? AND kind='image'",
+                             (scale, json.dumps(line), map_id))
+
+    def remove_map(self, map_id: int) -> str | None:
+        """Forget a picture map and the sensors placed on it. Returns the
+        picture's path, for the caller to delete. The street map stays."""
+        row = self._db.execute("SELECT kind, path FROM maps WHERE id=?", (map_id,)).fetchone()
+        if not row or row["kind"] == "street":
+            return None
+        with self._db:
+            self._db.execute("DELETE FROM placements WHERE map_id=?", (map_id,))
+            self._db.execute("DELETE FROM maps WHERE id=?", (map_id,))
+        if self.setting("active_map") == map_id:
+            self.set_setting("active_map", self.street_map())
+        return row["path"]
+
+    def active_map(self) -> int:
+        chosen = self.setting("active_map")
+        if chosen is not None and self._db.execute("SELECT 1 FROM maps WHERE id=?", (chosen,)).fetchone():
+            return chosen
+        return self.street_map()
+
+    def place(self, map_id: int, sensor: str, a: float, b: float) -> None:
+        with self._db:
+            self._db.execute("INSERT INTO placements (map_id, sensor, a, b) VALUES (?,?,?,?) "
+                             "ON CONFLICT (map_id, sensor) DO UPDATE SET a=excluded.a, b=excluded.b",
+                             (map_id, sensor, a, b))
+
+    def unplace(self, map_id: int, sensor: str) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM placements WHERE map_id=? AND sensor=?", (map_id, sensor))
+
+    def placements(self, map_id: int) -> dict[str, tuple[float, float]]:
+        return {row["sensor"]: (row["a"], row["b"])
+                for row in self._db.execute("SELECT * FROM placements WHERE map_id=?", (map_id,))}
 
     def record(self, event: dict) -> int | None:
         """Store an incident event. Returns the incident's row id, or None for
@@ -103,6 +204,52 @@ class Store:
                              (last_ts, severity, is_open, json.dumps(event), row["id"]))
             return row["id"]
 
+    def reassess(self, match_db: float = 8.0, forged_db: float = 15.0, flood: int = 50) -> list[tuple[dict, str]]:
+        """Judge stored deauth incidents again by where their frames came from.
+
+        For incidents recorded before the sensor told a network's own
+        disconnects from forged ones. Uses what was stored: retransmissions
+        are taken off the frame count, and the incident's signal strength is
+        compared with the access point's (its own reading, or failing that
+        the usual one from other incidents on the same network). Returns the
+        incidents whose severity changed, with what they were before.
+        """
+        rows = self.incidents("deauth")
+        usual: dict[tuple, list[float]] = {}
+        for r in rows:
+            if r.get("ap_rssi") is not None:
+                usual.setdefault((r["_sensor"], r["bssid"]), []).append(r["ap_rssi"])
+        changed = []
+        for r in rows:
+            if r.get("origin") or r["severity"] == "info" or not r.get("rssi"):
+                continue
+            known = sorted(usual.get((r["_sensor"], r["bssid"]), []))
+            ap = r.get("ap_rssi") if r.get("ap_rssi") is not None else known[len(known) // 2] if known else None
+            if ap is None:
+                continue
+            diff = round(r["rssi"]["avg"] - ap, 1)
+            messages = max(1, r.get("frames", 0) - r.get("retries", 0))
+            if abs(diff) <= match_db:
+                origin, severity = "network", "suspicious" if messages >= flood else "info"
+            elif abs(diff) <= forged_db:
+                origin, severity = "unclear", "suspicious"
+            else:
+                continue  # forged: the verdict stands
+            if _RANK[severity] >= _RANK[r["severity"]]:
+                continue
+            before = r["severity"]
+            data = {k: v for k, v in r.items() if not k.startswith("_")}
+            data.update(severity=severity, origin=origin, origin_delta=diff, messages=messages,
+                        evidence=list(r.get("evidence") or []) + [
+                            f"reassessed: signal {diff:+g} dB from the access point's usual"
+                            + (", sent from where it is" if origin == "network" else ", too close to call forged")])
+            with self._db:
+                self._db.execute("UPDATE incidents SET severity=?, data=? WHERE id=?",
+                                 (severity, json.dumps(data), r["_id"]))
+                self._db.execute("DELETE FROM reports WHERE incident_id=?", (r["_id"],))
+            changed.append((r, before))
+        return changed
+
     def record_status(self, event: dict) -> None:
         """Remember a sensor: when it was last heard from, where it is, how it is doing."""
         name = str(event.get("sensor") or LOCAL)
@@ -131,10 +278,14 @@ class Store:
                 self._db.execute("UPDATE incidents SET open=0 WHERE open=1 AND sensor=?", (sensor,))
 
     def incidents(self, kind: str | None = None, since: float | None = None,
-                  until: float | None = None) -> list[dict]:
+                  until: float | None = None, include_normal: bool = False) -> list[dict]:
         """Stored incidents, oldest first. Each is its latest event, plus
-        ``_id``, ``_sensor``, ``_open`` and the worst ``severity`` reached."""
+        ``_id``, ``_sensor``, ``_open``, ``_normal`` and the worst
+        ``severity`` reached. Incidents marked as normal traffic are left out
+        unless ``include_normal``."""
         sql, args = "SELECT * FROM incidents WHERE 1=1", []
+        if not include_normal:
+            sql += " AND normal IS NULL"
         if kind:
             sql, args = sql + " AND kind=?", args + [kind]
         if since is not None:
@@ -150,8 +301,65 @@ class Store:
     @staticmethod
     def _load(row: sqlite3.Row) -> dict:
         event = json.loads(row["data"])
-        event.update(_id=row["id"], _sensor=row["sensor"], _open=bool(row["open"]), severity=row["severity"])
+        event.update(_id=row["id"], _sensor=row["sensor"], _open=bool(row["open"]), severity=row["severity"],
+                     _normal=row["normal"] is not None, _archived=row["archived"])
         return event
+
+    def mark_normal(self, row_ids, normal: bool = True, ts: float | None = None) -> int:
+        """Mark incidents as normal traffic (or not). They stay stored, and
+        are left out of the dashboard, attacker profiles and reports.
+        Returns how many changed."""
+        ids = sorted({int(i) for i in row_ids})
+        if not ids:
+            return 0
+        marks = ",".join("?" * len(ids))
+        with self._db:
+            if normal:
+                cur = self._db.execute(f"UPDATE incidents SET normal=? WHERE normal IS NULL AND id IN ({marks})",
+                                       [ts if ts is not None else time.time(), *ids])
+            else:
+                cur = self._db.execute(f"UPDATE incidents SET normal=NULL WHERE normal IS NOT NULL AND id IN ({marks})",
+                                       ids)
+        return cur.rowcount
+
+    def archive(self, row_ids, archived: bool = True, ts: float | None = None) -> int:
+        """Archive incidents (or bring them back). Archived incidents are
+        still attacks: they stay in attacker profiles and reports, and only
+        leave the dashboard's list. Incidents still in progress are not
+        archived. Returns how many changed."""
+        ids = sorted({int(i) for i in row_ids})
+        if not ids:
+            return 0
+        marks = ",".join("?" * len(ids))
+        with self._db:
+            if archived:
+                cur = self._db.execute(f"UPDATE incidents SET archived=? WHERE archived IS NULL AND open=0 "
+                                       f"AND id IN ({marks})", [ts if ts is not None else time.time(), *ids])
+            else:
+                cur = self._db.execute(f"UPDATE incidents SET archived=NULL WHERE archived IS NOT NULL "
+                                       f"AND id IN ({marks})", ids)
+        return cur.rowcount
+
+    def archive_before(self, before: float, ts: float | None = None) -> int:
+        """Archive every finished incident whose last activity was before
+        ``before``. Returns how many were archived."""
+        with self._db:
+            cur = self._db.execute("UPDATE incidents SET archived=? WHERE archived IS NULL AND open=0 AND last_ts<?",
+                                   (ts if ts is not None else time.time(), before))
+        return cur.rowcount
+
+    def count_archived(self) -> int:
+        return self._db.execute(
+            "SELECT COUNT(*) FROM incidents WHERE archived IS NOT NULL AND normal IS NULL").fetchone()[0]
+
+    def is_normal(self, row_id: int | None) -> bool:
+        if row_id is None:
+            return False
+        row = self._db.execute("SELECT normal FROM incidents WHERE id=?", (row_id,)).fetchone()
+        return bool(row) and row["normal"] is not None
+
+    def count_normal(self) -> int:
+        return self._db.execute("SELECT COUNT(*) FROM incidents WHERE normal IS NOT NULL").fetchone()[0]
 
     def set_report(self, row_id: int, path: str, ts: float) -> None:
         with self._db:
