@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dede"
+version = "0.2.0"
+description = "DeDe (Deauth Detector): receive-only Wi-Fi deauthentication attack detector with attacker profiles, incident reports and multi-sensor location"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Robert Drake" }]
+requires-python = ">=3.11"
+keywords = ["wifi", "802.11", "deauthentication", "pwnagotchi", "intrusion-detection", "wids"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+    "Topic :: System :: Networking :: Monitoring",
+]
+dependencies = []
+
+[project.optional-dependencies]
+tray = ["PyQt6"]
+test = ["pytest", "scapy", "PyQt6"]
+
+[project.scripts]
+dede-intel = "dede.intel.__main__:main"
+dede-replay = "dede.replay:main"
+dede-sensor = "dede.sensor:main"
+dede-tray = "dede.tray.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "tests"]
+testpaths = ["tests"]

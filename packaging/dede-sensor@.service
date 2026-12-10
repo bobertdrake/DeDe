@@ -1,0 +1,29 @@
+# Instance name is the wireless interface, e.g. dede-sensor@wlan0.service
+[Unit]
+Description=DeDe deauth sensor on %i
+After=network.target
+BindsTo=sys-subsystem-net-devices-%i.device
+After=sys-subsystem-net-devices-%i.device
+
+[Service]
+# Add --name, --position X,Y and --listen HOST:PORT here for a multi-sensor site.
+ExecStart=/usr/local/bin/dede-sensor --iface %i
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=dede
+RuntimeDirectoryMode=0755
+
+# Raw capture and interface control. CAP_SYS_MODULE is for reloading the
+# adapter's driver when it stops delivering unicast frames (see the README);
+# remove it if your adapter does not need that.
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_SYS_MODULE
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_SYS_MODULE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# AF_INET is only used with --listen.
+RestrictAddressFamilies=AF_PACKET AF_UNIX AF_NETLINK AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
